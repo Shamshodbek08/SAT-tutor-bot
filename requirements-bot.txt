@@ -1,0 +1,8 @@
+python-telegram-bot==21.6
+openai>=1.30.0
+supabase>=2.31.0
+python-dotenv==1.0.1
+Pillow==10.4.0
+requests>=2.31.0
+imagehash>=4.3.0
+pytesseract>=0.3.10

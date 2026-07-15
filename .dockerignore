@@ -1,0 +1,24 @@
+dashboard/
+QuestionBooks/
+sliced_questions/
+Question identification/
+__pycache__/
+.claude/
+.git/
+.env
+*.pyc
+
+slice_questions.py
+extract_answers.py
+load_taxonomy.py
+upload_questions.py
+hash_existing_questions.py
+tag_subtopics.py
+
+SAT_Tutor_Bot_System_Documentation.docx
+PROGRESS.md
+WORKING_APIS.md
+attendance_test_result.txt
+_ans_dump2.txt
+_topic_check.txt
+requirements.txt
