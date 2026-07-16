@@ -102,6 +102,8 @@ HOMEWORK_SELECT_LESSON       = 18
 HOMEWORK_AWAITING_SUBMISSION = 19
 ATTENDANCE_SELECT_PRESENT    = 20
 ABSENCE_REASON_REPLY         = 21
+PARTICIPATION_RATING_SELECT  = 22
+PARTICIPATION_NOTE_REPLY     = 23
 
 # Set in main() once the ConversationHandler is built. Needed so the attendance
 # flow can push an ABSENT STUDENT (not the teacher currently interacting with the
@@ -724,6 +726,18 @@ def db_save_absence_reason(attendance_id: int, reason: str) -> None:
     supabase.table("lesson_attendance").update({
         "absence_reason": reason,
         "reason_collected_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", attendance_id).execute()
+
+
+def db_save_participation_rating(attendance_id: int, rating: str) -> None:
+    supabase.table("lesson_attendance").update({
+        "participation_rating": rating,
+    }).eq("id", attendance_id).execute()
+
+
+def db_save_participation_notes(attendance_id: int, notes: str) -> None:
+    supabase.table("lesson_attendance").update({
+        "additional_notes": notes,
     }).eq("id", attendance_id).execute()
 
 
@@ -1795,6 +1809,28 @@ def build_attendance_keyboard(lesson_id: int, students: list[dict], present_ids:
     return InlineKeyboardMarkup(buttons)
 
 
+# Participation rating — collected one present student at a time, right after
+# the present/absent checklist is submitted via "Done".
+PARTICIPATION_OPTIONS = [
+    ("distracted", "😴 Distracted"),
+    ("okay",       "😐 Okay"),
+    ("engaged",    "🙂 Engaged"),
+    ("excellent",  "🤩 Excellent"),
+]
+_PARTICIPATION_LABELS = dict(PARTICIPATION_OPTIONS)
+
+
+def participation_rating_keyboard(attendance_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"partrate:{attendance_id}:{code}")]
+        for code, label in PARTICIPATION_OPTIONS
+    ])
+
+
+def participation_note_keyboard(attendance_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ Skip", callback_data=f"partskip:{attendance_id}")]])
+
+
 async def start_attendance_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, lesson: dict) -> int:
     try:
         students = db_get_approved_students(lesson["group_name"])
@@ -1862,7 +1898,8 @@ async def handle_attendance_done(update: Update, context: ContextTypes.DEFAULT_T
         return ConversationHandler.END
 
     present_count = 0
-    absent_entries = []  # (student, attendance_row)
+    present_entries = []  # (student, attendance_row)
+    absent_entries = []   # (student, attendance_row)
     for s in students:
         status = "present" if s["telegram_id"] in present_ids else "absent"
         try:
@@ -1872,6 +1909,7 @@ async def handle_attendance_done(update: Update, context: ContextTypes.DEFAULT_T
             continue
         if status == "present":
             present_count += 1
+            present_entries.append((s, row))
         else:
             absent_entries.append((s, row))
 
@@ -1884,7 +1922,15 @@ async def handle_attendance_done(update: Update, context: ContextTypes.DEFAULT_T
 
     date_str = lesson["lesson_date"] if lesson else "the"
     await notify_absent_students(context, date_str, absent_entries)
-    return ConversationHandler.END
+
+    if not present_entries:
+        return ConversationHandler.END
+
+    context.user_data["participation_queue"] = [
+        {"attendance_id": row["id"], "full_name": s["full_name"]}
+        for s, row in present_entries
+    ]
+    return await send_next_participation_prompt(context, update.effective_chat.id)
 
 
 async def notify_absent_students(context: ContextTypes.DEFAULT_TYPE, date_str: str, absent_entries: list) -> None:
@@ -1904,6 +1950,84 @@ async def notify_absent_students(context: ContextTypes.DEFAULT_TYPE, date_str: s
         context.application.user_data[student_id]["absence_attendance_id"] = attendance_row["id"]
         if CONV_HANDLER is not None:
             CONV_HANDLER._conversations[(student_id, student_id)] = ABSENCE_REASON_REPLY
+
+
+# ── Participation rating — one present student at a time, right after Done ────
+
+async def send_next_participation_prompt(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> int:
+    """Pops the next present student off the queue and asks for their rating.
+    Ends the teacher's conversation once the queue is empty."""
+    queue = context.user_data.get("participation_queue", [])
+    if not queue:
+        context.user_data.pop("participation_current", None)
+        await context.bot.send_message(chat_id=chat_id, text="✅ Participation notes saved for all present students.")
+        return ConversationHandler.END
+
+    student = queue.pop(0)
+    context.user_data["participation_current"] = student
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"How was {student['full_name']}'s participation?",
+        reply_markup=participation_rating_keyboard(student["attendance_id"]),
+    )
+    return PARTICIPATION_RATING_SELECT
+
+
+async def handle_participation_rating(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    try:
+        _, attendance_id_str, code = query.data.split(":")
+        attendance_id = int(attendance_id_str)
+    except Exception:
+        return PARTICIPATION_RATING_SELECT
+
+    label = _PARTICIPATION_LABELS.get(code)
+    if not label:
+        return PARTICIPATION_RATING_SELECT
+
+    try:
+        db_save_participation_rating(attendance_id, label)
+    except Exception as e:
+        logger.error(f"DB error saving participation rating: {e}")
+
+    student = context.user_data.get("participation_current", {})
+    full_name = student.get("full_name", "this student")
+    await query.edit_message_text(f"{label} — {full_name}", reply_markup=None)
+
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"Any additional thoughts on {full_name}? (optional)",
+        reply_markup=participation_note_keyboard(attendance_id),
+    )
+    return PARTICIPATION_NOTE_REPLY
+
+
+async def handle_participation_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_reply_markup(reply_markup=None)
+    return await send_next_participation_prompt(context, update.effective_chat.id)
+
+
+async def receive_participation_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message.text:
+        await update.message.reply_text("Please send a short text note, or tap Skip above.")
+        return PARTICIPATION_NOTE_REPLY
+
+    student = context.user_data.get("participation_current", {})
+    attendance_id = student.get("attendance_id")
+    note = update.message.text.strip()
+
+    if attendance_id:
+        try:
+            db_save_participation_notes(attendance_id, note)
+        except Exception as e:
+            logger.error(f"DB error saving participation note: {e}")
+
+    await update.message.reply_text("Noted ✅")
+    return await send_next_participation_prompt(context, update.effective_chat.id)
 
 
 async def receive_absence_reason(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -3544,6 +3668,13 @@ def main() -> None:
             ATTENDANCE_SELECT_PRESENT: [
                 CallbackQueryHandler(handle_attendance_toggle, pattern=r"^attendtoggle:"),
                 CallbackQueryHandler(handle_attendance_done, pattern=r"^attenddone:"),
+            ],
+            PARTICIPATION_RATING_SELECT: [
+                CallbackQueryHandler(handle_participation_rating, pattern=r"^partrate:"),
+            ],
+            PARTICIPATION_NOTE_REPLY: [
+                CallbackQueryHandler(handle_participation_skip, pattern=r"^partskip:"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_participation_note),
             ],
             ABSENCE_REASON_REPLY: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_absence_reason),

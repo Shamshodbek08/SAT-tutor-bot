@@ -14,7 +14,7 @@ upload_questions.py
 hash_existing_questions.py
 tag_subtopics.py
 
-SAT_Tutor_Bot_System_Documentation.docx
+*.docx
 PROGRESS.md
 WORKING_APIS.md
 attendance_test_result.txt
