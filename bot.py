@@ -10,8 +10,9 @@ import logging
 import requests
 import imagehash
 import pytesseract
+from collections import Counter
 from PIL import Image
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time
 from dotenv import load_dotenv
 from telegram import (
     Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton,
@@ -3596,6 +3597,263 @@ async def handle_student_action_callback(update: Update, context: ContextTypes.D
         await query.edit_message_text(DB_ERROR_MSG, reply_markup=None)
 
 
+# ── Weekly report — automatic job, sends the Super Admin one summary per group ─
+
+WEEKLY_REPORT_DAY      = 0   # JobQueue.run_daily convention: 0=Sunday ... 6=Saturday
+WEEKLY_REPORT_HOUR     = 9
+WEEKLY_REPORT_MINUTE   = 0
+TELEGRAM_MESSAGE_LIMIT = 4096
+
+# Reuses the same 4 labels the participation-rating buttons already write to
+# lesson_attendance, so the scale/order is defined in exactly one place.
+_PARTICIPATION_SCALE          = {label: i + 1 for i, (_, label) in enumerate(PARTICIPATION_OPTIONS)}
+_PARTICIPATION_LABEL_BY_SCORE = {i + 1: label for i, (_, label) in enumerate(PARTICIPATION_OPTIONS)}
+
+
+def db_get_recent_lessons(group_name: str, since_iso: str) -> list[dict]:
+    return (
+        supabase.table("lessons")
+        .select("id, lesson_date")
+        .eq("group_name", group_name)
+        .gte("created_at", since_iso)
+        .order("created_at")
+        .execute()
+        .data
+    )
+
+
+def db_get_attendance_for_lessons(lesson_ids: list[int]) -> list[dict]:
+    if not lesson_ids:
+        return []
+    return (
+        supabase.table("lesson_attendance")
+        .select("lesson_id, student_id, status, participation_rating, additional_notes")
+        .in_("lesson_id", lesson_ids)
+        .execute()
+        .data
+    )
+
+
+def db_get_homework_item_ids_for_lessons(lesson_ids: list[int]) -> list[int]:
+    if not lesson_ids:
+        return []
+    result = supabase.table("homework_items").select("id").in_("lesson_id", lesson_ids).execute()
+    return [row["id"] for row in result.data]
+
+
+def db_get_homework_submission_counts(item_ids: list[int]) -> dict[int, int]:
+    """Maps student_id -> how many of this week's homework items they submitted."""
+    if not item_ids:
+        return {}
+    result = (
+        supabase.table("homework_submissions")
+        .select("student_id")
+        .in_("homework_item_id", item_ids)
+        .eq("status", "submitted")
+        .execute()
+    )
+    counts: dict[int, int] = {}
+    for row in result.data:
+        counts[row["student_id"]] = counts.get(row["student_id"], 0) + 1
+    return counts
+
+
+def db_get_recent_attempts(telegram_id: int, since_iso: str) -> list[dict]:
+    return (
+        supabase.table("question_attempts")
+        .select("topic, is_correct")
+        .eq("telegram_id", telegram_id)
+        .gte("created_at", since_iso)
+        .execute()
+        .data
+    )
+
+
+def average_participation_rating(ratings: list[str]) -> str | None:
+    """Maps this week's participation_rating values to a 1-4 scale, averages them, and
+    maps the rounded result back to the nearest label. None if nothing was recorded."""
+    scored = [_PARTICIPATION_SCALE[r] for r in ratings if r in _PARTICIPATION_SCALE]
+    if not scored:
+        return None
+    nearest = max(1, min(4, round(sum(scored) / len(scored))))
+    return _PARTICIPATION_LABEL_BY_SCORE[nearest]
+
+
+def build_fixed_student_summary(data: dict) -> str:
+    """Plain data-only summary for a student with no notes this week — no AI call needed."""
+    topics_str = " and ".join(data["top_topics"]) if data["top_topics"] else "no particular topic"
+    accuracy_str = f"{data['accuracy']}%" if data["accuracy"] is not None else "N/A"
+    rating_str = data["rating_label"] or "no rating recorded"
+
+    return (
+        f"{data['full_name']} attended {data['attended']}/{data['total_lessons']} classes and submitted "
+        f"{data['homework_submitted']}/{data['homework_total']} homework assignments this week. "
+        f"They asked {data['total_questions']} practice questions through the bot with {accuracy_str} "
+        f"accuracy, focusing on {topics_str}. Class participation this week averaged {rating_str}."
+    )
+
+
+async def generate_ai_student_summary(data: dict) -> str:
+    """One AI call for a student who has notes this week — blends the data with the
+    teacher's raw notes into a single warm-but-honest paragraph."""
+    topics_str = ", ".join(data["top_topics"]) if data["top_topics"] else "no particular topic"
+    accuracy_str = f"{data['accuracy']}%" if data["accuracy"] is not None else "N/A"
+    rating_str = data["rating_label"] or "no rating recorded"
+    notes_block = "\n".join(f"- ({n['lesson_date']}): {n['text']}" for n in data["notes"])
+
+    messages = [
+        {"role": "system", "content": (
+            "You are an experienced, caring SAT math tutor writing a weekly progress note about a "
+            "student. A teacher will review it and may forward it to the student's parents. Write ONE "
+            "natural paragraph (3-5 sentences) that blends the data below with the teacher's own notes "
+            "into a single cohesive summary. Be warm but honest — acknowledge any struggles plainly and "
+            "constructively, never sugarcoat, but keep an encouraging teacher voice, not a cold data dump. "
+            "Weave the numbers into prose rather than listing them, and don't start with the student's "
+            "name (it's already shown as a header above this paragraph)."
+        )},
+        {"role": "user", "content": (
+            f"Student: {data['full_name']}\n"
+            f"Attendance: {data['attended']}/{data['total_lessons']} classes this week\n"
+            f"Homework: {data['homework_submitted']}/{data['homework_total']} items submitted this week\n"
+            f"Bot practice: {data['total_questions']} questions asked, {accuracy_str} accuracy, "
+            f"mostly on {topics_str}\n"
+            f"Participation this week: {rating_str}\n\n"
+            f"Teacher's notes from this week's lessons:\n{notes_block}\n\n"
+            "Write the summary paragraph now."
+        )},
+    ]
+    return chat(messages).strip()
+
+
+async def send_chunked_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, header: str, sections: list[str]) -> None:
+    """Sends header + sections as one or more messages, never splitting a single section
+    across messages, staying under Telegram's per-message character limit."""
+    chunk = header
+    for section in sections:
+        candidate = f"{chunk}\n\n{section}"
+        if len(candidate) > TELEGRAM_MESSAGE_LIMIT and chunk:
+            await context.bot.send_message(chat_id=chat_id, text=chunk)
+            chunk = section
+        else:
+            chunk = candidate
+    if chunk:
+        await context.bot.send_message(chat_id=chat_id, text=chunk)
+
+
+async def send_weekly_group_report(
+    context: ContextTypes.DEFAULT_TYPE, group_name: str, since_iso: str, since_dt: datetime, now_dt: datetime,
+) -> None:
+    try:
+        students = db_get_approved_students(group_name)
+    except Exception as e:
+        logger.error(f"Weekly report: DB error fetching students for {group_name}: {e}")
+        return
+    if not students:
+        return
+
+    try:
+        lessons = db_get_recent_lessons(group_name, since_iso)
+    except Exception as e:
+        logger.error(f"Weekly report: DB error fetching lessons for {group_name}: {e}")
+        return
+    if not lessons:
+        return  # no lessons held this week — skip this group entirely, not an empty report
+
+    lesson_ids = [l["id"] for l in lessons]
+    lesson_date_by_id = {l["id"]: l["lesson_date"] for l in lessons}
+
+    try:
+        attendance_rows = db_get_attendance_for_lessons(lesson_ids)
+        item_ids = db_get_homework_item_ids_for_lessons(lesson_ids)
+        submitted_counts = db_get_homework_submission_counts(item_ids)
+    except Exception as e:
+        logger.error(f"Weekly report: DB error fetching attendance/homework for {group_name}: {e}")
+        return
+
+    homework_total = len(item_ids)
+    attendance_by_student: dict[int, list[dict]] = {}
+    for row in attendance_rows:
+        attendance_by_student.setdefault(row["student_id"], []).append(row)
+
+    sections = []
+    for student in students:
+        student_id = student["telegram_id"]
+        full_name = student["full_name"]
+        student_attendance = attendance_by_student.get(student_id, [])
+
+        attended = sum(1 for r in student_attendance if r["status"] == "present")
+        total_lessons = len(student_attendance)
+        homework_submitted = submitted_counts.get(student_id, 0)
+
+        try:
+            attempts = db_get_recent_attempts(student_id, since_iso)
+        except Exception as e:
+            logger.error(f"Weekly report: DB error fetching attempts for {student_id}: {e}")
+            attempts = []
+
+        total_questions = len(attempts)
+        correct = sum(1 for a in attempts if a["is_correct"])
+        accuracy = round(correct / total_questions * 100) if total_questions else None
+        top_topics = [t for t, _ in Counter(a["topic"] for a in attempts if a.get("topic")).most_common(2)]
+
+        ratings = [r["participation_rating"] for r in student_attendance if r.get("participation_rating")]
+        rating_label = average_participation_rating(ratings)
+
+        notes = [
+            {"lesson_date": lesson_date_by_id.get(r["lesson_id"], "an earlier lesson"), "text": r["additional_notes"]}
+            for r in student_attendance if r.get("additional_notes")
+        ]
+
+        data = {
+            "full_name": full_name,
+            "attended": attended,
+            "total_lessons": total_lessons,
+            "homework_submitted": homework_submitted,
+            "homework_total": homework_total,
+            "total_questions": total_questions,
+            "accuracy": accuracy,
+            "top_topics": top_topics,
+            "rating_label": rating_label,
+            "notes": notes,
+        }
+
+        try:
+            body = await generate_ai_student_summary(data) if notes else build_fixed_student_summary(data)
+        except Exception as e:
+            logger.error(f"Weekly report: AI error building summary for {full_name}: {e}")
+            body = build_fixed_student_summary(data)
+
+        sections.append(f"👤 {full_name}\n{'─' * 20}\n{body}")
+
+    if not sections:
+        return
+
+    date_range = f"{since_dt.strftime('%b %d')}–{now_dt.strftime('%b %d')}"
+    header = f"📊 Weekly Report — {group_name} ({date_range})"
+
+    try:
+        await send_chunked_message(context, SUPER_ADMIN_ID, header, sections)
+    except Exception as e:
+        logger.error(f"Weekly report: failed to send report for {group_name}: {e}")
+
+
+async def run_weekly_reports(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """JobQueue callback — fires every Sunday at WEEKLY_REPORT_HOUR:WEEKLY_REPORT_MINUTE
+    Tashkent time. One combined message per group with at least one lesson this week."""
+    now_dt = datetime.now(TASHKENT_TZ)
+    since_dt = now_dt - timedelta(days=7)
+    since_iso = since_dt.astimezone(timezone.utc).isoformat()
+
+    try:
+        groups = db_get_groups()
+    except Exception as e:
+        logger.error(f"Weekly report: DB error fetching groups: {e}")
+        return
+
+    for group_name in groups:
+        await send_weekly_group_report(context, group_name, since_iso, since_dt, now_dt)
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -3730,6 +3988,19 @@ def main() -> None:
     global CONV_HANDLER
     CONV_HANDLER = conv_handler
     app.add_handler(conv_handler)
+
+    if app.job_queue is not None:
+        app.job_queue.run_daily(
+            run_weekly_reports,
+            time=time(hour=WEEKLY_REPORT_HOUR, minute=WEEKLY_REPORT_MINUTE, tzinfo=TASHKENT_TZ),
+            days=(WEEKLY_REPORT_DAY,),
+            name="weekly_report",
+        )
+    else:
+        logger.warning(
+            "JobQueue unavailable — install with pip install \"python-telegram-bot[job-queue]\" "
+            "to enable the automatic weekly report."
+        )
 
     logger.info("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
