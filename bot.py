@@ -2134,10 +2134,12 @@ async def advance_homework(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         context.user_data.pop("homework_lesson_id", None)
         context.user_data.pop("homework_current_item_id", None)
         context.user_data.pop("homework_current_item_number", None)
+        context.user_data.pop("homework_current_item_description", None)
         return WAITING_FOR_MENU
 
     context.user_data["homework_current_item_id"] = next_item["id"]
     context.user_data["homework_current_item_number"] = next_item["item_number"]
+    context.user_data["homework_current_item_description"] = next_item["description"]
     await context.bot.send_message(
         chat_id,
         f"📖 Item {next_item['item_number']}: {next_item['description']}\nSend your finished homework here 👇",
@@ -2157,6 +2159,7 @@ async def receive_homework_submission(update: Update, context: ContextTypes.DEFA
     telegram_id = update.effective_user.id
     item_id = context.user_data.get("homework_current_item_id")
     item_number = context.user_data.get("homework_current_item_number")
+    item_description = context.user_data.get("homework_current_item_description")
     lesson_id = context.user_data.get("homework_lesson_id")
 
     try:
@@ -2169,7 +2172,8 @@ async def receive_homework_submission(update: Update, context: ContextTypes.DEFA
     full_name = student["full_name"] if student else "Unknown"
     group = lesson["group_name"] if lesson else "Unknown"
     date_str = lesson["lesson_date"] if lesson else "Unknown"
-    caption = f"{full_name} — {group} — {date_str} — Item {item_number}"
+    item_label = f"Item {item_number}: {item_description}" if item_description else f"Item {item_number}"
+    caption = f"{full_name} — {group} — {date_str} — {item_label}"
 
     try:
         if update.message.photo:
