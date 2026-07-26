@@ -3603,7 +3603,7 @@ async def handle_student_action_callback(update: Update, context: ContextTypes.D
 
 # ── Weekly report — automatic job, sends the Super Admin one summary per group ─
 
-WEEKLY_REPORT_DAY      = 0   # JobQueue.run_daily convention: 0=Sunday ... 6=Saturday
+WEEKLY_REPORT_DAY      = 1   # JobQueue.run_daily convention: 0=Sunday ... 6=Saturday
 WEEKLY_REPORT_HOUR     = 9
 WEEKLY_REPORT_MINUTE   = 0
 TELEGRAM_MESSAGE_LIMIT = 4096
